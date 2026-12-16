@@ -1,0 +1,238 @@
+name: Blender Windows x64 libraries
+"on":
+  push:
+    branches: [main, master]
+    paths: ['.github/workflows/blender-win64-libs.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 22 * * *' # 06:23 Asia/Shanghai
+
+permissions:
+  contents: write
+concurrency:
+  group: blender-win64-libs
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_REPO: ${{ github.repository }}
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Resolve stable version and locked library commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 -u {0}
+        run: |
+          import json, os, re, subprocess as sp
+
+          def page(url):
+              return sp.check_output(['curl','-fsSL','--retry','4','--retry-all-errors',
+                                      '--max-time','90',url], text=True)
+
+          def gh(*args):
+              return json.loads(sp.check_output(['gh', *args], text=True))
+
+          def stable():
+              root = 'https://download.blender.org/release/'
+              series = {tuple(map(int, m)) for m in re.findall(
+                  r'href="Blender(\d+)\.(\d+)/"', page(root))}
+              for major, minor in sorted(series, reverse=True)[:3]:
+                  prefix = f'{major}.{minor}'
+                  listing = page(f'{root}Blender{prefix}/')
+                  patches = re.findall(r'href="blender-' + re.escape(prefix) +
+                                       r'\.(\d+)-windows-x64\.zip"', listing)
+                  if patches:
+                      return f'{prefix}.{max(map(int, patches))}'
+              raise RuntimeError('No stable Windows x64 release found')
+
+          version = stable()
+          print('Blender', version)
+          meta = gh('api', f'repos/blender/blender/contents/lib/windows_x64?ref=v{version}')
+          sha = meta['sha']
+          if not re.fullmatch('[0-9a-f]{40}', sha) or meta['type'] != 'submodule':
+              raise RuntimeError('Invalid Windows x64 gitlink')
+          print('Library commit', sha)
+          tag = f'win64-v{version}-{sha[:12]}'
+          releases = gh('release','list','--limit','100','--json','tagName,isDraft')
+          exists = any(r['tagName'] == tag and not r['isDraft'] for r in releases)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              print(f'version={version}\nsha={sha}\ntag={tag}\nskip={int(exists)}', file=f)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              print(f'Blender {version} · windows_x64 · {sha}\n', file=f)
+              if exists:
+                  print('已发布，跳过重复下载和打包。', file=f)
+      - name: Fetch only the selected snapshot and its LFS objects
+        if: steps.resolve.outputs.skip == '0'
+        env:
+          LIB_SHA: ${{ steps.resolve.outputs.sha }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+        shell: python3 -u {0}
+        run: |
+          import os, subprocess as sp, time
+
+          sha = os.environ['LIB_SHA']
+          series = os.environ['VERSION'].rsplit('.',1)[0]
+          sp.run(['git','init','-q','snapshot'],check=True)
+          def git(*args, retry=False):
+              for delay in ([0,10,30,60] if retry else [0]):
+                  time.sleep(delay)
+                  result = sp.run(['git',*args],cwd='snapshot')
+                  if result.returncode == 0:
+                      return
+              result.check_returncode()
+
+          git('lfs','install','--local','--skip-smudge')
+          git('remote','add','origin','https://projects.blender.org/blender/lib-windows_x64.git')
+          git('config','lfs.concurrenttransfers','4')
+          git('config','lfs.activitytimeout','180')
+          git('config','lfs.transfer.maxretries','8')
+          try:
+              git('fetch','--no-tags','--depth=1','origin',sha,retry=True)
+          except sp.CalledProcessError:
+              git('fetch','--no-tags','--depth=50','origin',f'blender-v{series}-release',retry=True)
+          git('checkout','-q','--detach',sha)
+          if sp.check_output(['git','rev-parse','HEAD'],cwd='snapshot',text=True).strip() != sha:
+              raise RuntimeError('Incorrect library checkout')
+          git('lfs','fetch','origin','HEAD',retry=True)
+      - name: Validate real LFS objects and build independent ZIP files
+        if: steps.resolve.outputs.skip == '0'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          LIB_SHA: ${{ steps.resolve.outputs.sha }}
+        shell: python3 -u {0}
+        run: |
+          import hashlib, os, re, subprocess as sp, zipfile
+          from pathlib import Path
+
+          root = Path('snapshot')
+          out = Path('dist')
+          out.mkdir()
+          version, sha = os.environ['VERSION'], os.environ['LIB_SHA']
+          limit = 1900 * 1024**2
+          pointer = b'version https://git-lfs.github.com/spec/v1'
+          media = root / '.git/lfs/objects'
+          entries = sp.check_output(['git','ls-files','-z'], cwd=root).decode().split('\0')
+          seen, paths, hashes = set(), [], {}
+          total = lfs_count = 0
+
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+
+          for name in filter(None, entries):
+              if name in {'.gitattributes', '.gitignore', '.lfsconfig'}:
+                  continue
+              p = root / name
+              if p.is_symlink() or not p.is_file() or '\\' in name or name.casefold() in seen:
+                  raise ValueError(f'Unsupported Windows entry: {name}')
+              seen.add(name.casefold())
+              if p.stat().st_size <= 1024:
+                  data = p.read_bytes()
+                  if data.startswith(pointer):
+                      oid = re.search(rb'(?m)^oid sha256:([a-f0-9]{64})\r?$', data)[1].decode()
+                      size = int(re.search(rb'(?m)^size (\d+)\r?$', data)[1])
+                      p = media / oid[:2] / oid[2:4] / oid
+                      if not p.is_file() or p.stat().st_size != size or digest(p) != oid:
+                          raise ValueError(f'Missing or corrupt LFS object: {name}')
+                      if size <= 1024 and p.read_bytes().startswith(pointer):
+                          raise ValueError(f'Nested pointer: {name}')
+                      lfs_count += 1
+              total += p.stat().st_size
+              paths.append((p, 'lib/windows_x64/' + name))
+
+          if not lfs_count or not all(any(n.endswith(ext) for n in seen) for ext in ('.lib','.dll','.h')):
+              raise ValueError('Incomplete Windows development libraries')
+          print(f'{len(paths)} files, {lfs_count} verified LFS objects, {total} bytes')
+
+          parts = []
+          while paths:
+              path = out / f'blender-{version}-windows_x64-part{len(parts)+1:02d}.zip'
+              with zipfile.ZipFile(path, 'x', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+                  while paths:
+                      p, name = paths[-1]
+                      if z.filelist and (z.fp.tell() + p.stat().st_size > limit or len(z.filelist) >= 60000):
+                          break
+                      z.write(p, name)
+                      paths.pop()
+              if path.stat().st_size >= 2**31:
+                  raise ValueError(f'Oversized ZIP: {path}')
+              with zipfile.ZipFile(path) as z:
+                  if z.testzip() is not None:
+                      raise ValueError(f'ZIP verification failed: {path}')
+              print(path, path.stat().st_size)
+              hashes[path.name] = digest(path)
+              parts.append(path)
+          (out / 'SHA256SUMS.txt').write_text(''.join(f'{h}  {n}\n' for n,h in hashes.items()))
+          base = f"https://github.com/{os.environ['GH_REPO']}/releases/download/win64-v{version}-{sha[:12]}"
+          links = '\n'.join(f'- [{p.name}]({base}/{p.name})  ({p.stat().st_size/2**20:.1f} MiB)' for p in parts)
+          notes = f"""## Blender {version} · Windows x64 预编译依赖库
+
+          请下载下面全部 **{len(parts)}** 个 ZIP，分别解压到同一个 Blender {version} 源码根目录（有 CMakeLists.txt 的那层），合并 lib 文件夹。最终路径为 lib/windows_x64/。不要选择下方的 Source code。
+
+          {links}
+
+          共 {len(seen)} 个文件，解压后约 {total/2**30:.2f} GiB。已校验 {lfs_count} 个 LFS 对象及各 ZIP 的 CRC。[SHA-256 校验清单]({base}/SHA256SUMS.txt)
+
+          [对应源码](https://download.blender.org/source/blender-{version}.tar.xz) · [官方依赖库提交](https://projects.blender.org/blender/lib-windows_x64/commit/{sha})
+
+          非官方重新打包，保留上游文件及其各自许可。只包含依赖库，不含 Git 历史、编译器和 Blender 安装程序。
+          """
+          Path('notes.md').write_text(notes, encoding='utf-8')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              print(notes, file=f)
+      - name: Upload to a draft and publish only after verification
+        if: steps.resolve.outputs.skip == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+        shell: python3 -u {0}
+        run: |
+          import hashlib, json, os, subprocess as sp, time
+          from pathlib import Path
+
+          tag = os.environ['TAG']
+          def release(*args):
+              return sp.check_output(['gh','release',*args], text=True)
+
+          def info():
+              return json.loads(release('view',tag,'--json','isDraft,assets,url'))
+
+          drafts = json.loads(release('list','--limit','100','--json','tagName,isDraft'))
+          if not any(r['tagName'] == tag and r['isDraft'] for r in drafts):
+              release('create',tag,'--draft','--target',os.environ['GITHUB_SHA'],
+                      '--title',f"Blender {os.environ['VERSION']} | Windows x64 libraries",
+                      '--notes-file','notes.md')
+          if not info()['isDraft']:
+              raise RuntimeError('Refusing to modify a published release')
+          files = sorted(Path('dist').iterdir())
+          for p in files:
+              print('Uploading',p.name)
+              for attempt in range(4):
+                  try:
+                      release('upload',tag,str(p),'--clobber')
+                      break
+                  except sp.CalledProcessError:
+                      if attempt == 3:
+                          raise
+                      time.sleep(15 * (attempt + 1))
+          state = info()
+          assets = {a['name']:a for a in state['assets']}
+          if not state['isDraft'] or set(assets) != {p.name for p in files}:
+              raise ValueError('Unexpected release contents')
+          for p in files:
+              a = assets[p.name]
+              if a['size'] != p.stat().st_size or a['state'].lower() != 'uploaded':
+                  raise ValueError(f'Incomplete upload: {p}')
+              if a.get('digest'):
+                  with p.open('rb') as f:
+                      if a['digest'] != 'sha256:' + hashlib.file_digest(f,'sha256').hexdigest():
+                          raise ValueError(f'Upload checksum failed: {p}')
+          release('edit',tag,'--notes-file','notes.md','--draft=false','--latest')
+          print(info()['url'])
